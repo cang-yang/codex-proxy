@@ -567,6 +567,7 @@ export interface OpenAIModel {
   supported_reasoning_efforts?: { reasoning_effort: string; description: string }[];
   input_modalities?: string[];
   output_modalities?: string[];
+  supported_endpoints?: string[];
   service_tiers?: { id: string; name: string; description: string }[];
   default_service_tier?: string;
   additional_speed_tiers?: string[];

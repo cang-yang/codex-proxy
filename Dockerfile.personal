@@ -1,0 +1,9 @@
+FROM ghcr.io/icebear0828/codex-proxy@sha256:7ae5024773a779822f67833f60dc12b9346aec18829d3fafd7ee66336b18967c
+ARG REVISION
+LABEL org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.description="Unofficial modified Codex Proxy: chat images and model discovery, non-commercial only"
+ENV PROXY_VERSION=2.1.27-personal.${REVISION}
+COPY server-bundle.mjs /app/app/server-bundle.mjs
+COPY public/ /app/public/
+COPY LICENCE /app/LICENCE
+RUN node --check /app/app/server-bundle.mjs

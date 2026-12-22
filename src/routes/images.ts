@@ -33,6 +33,7 @@ import { validateClientKeyModel, recordClientKeyUsage } from "./shared/proxy-han
 import type { FormatAdapter, ProxyRequest } from "./shared/proxy-handler-types.js";
 import { handleCodexAuxiliaryJson } from "./codex-auxiliary.js";
 import { supportsCodexAuxiliaryJson } from "../proxy/upstream-adapter.js";
+import { chatImageFormat, chatImagePath, imageOrigin, imageTurn, previewImage, type ImageProtocol } from "./shared/chat-images.js";
 import {
   buildImageGenerationCodexRequest,
   buildImageEditCodexRequest,
@@ -190,28 +191,53 @@ async function runApiKeyImagesPassthrough(
   return response;
 }
 
-export function createImagesRoutes(
+export function handleChatImage(
+  c: Context,
+  protocol: ImageProtocol,
+  body: Record<string, unknown>,
   accountPool: AccountPool,
   cookieJar?: CookieJar,
   proxyPool?: ProxyPool,
-  clientKeyPool?: ClientKeyPool,
-  upstreamRouter?: UpstreamRouter,
-): Hono {
-  const app = new Hono();
-  app.onError(errorHandler);
+): Promise<Response> | Response {
+  const origin = imageOrigin();
+  let turn;
+  try {
+    turn = imageTurn(body, protocol, origin);
+  } catch (error) {
+    return invalidRequest(c, error instanceof Error ? error.message : "Invalid image prompt");
+  }
+  const handler = accountImageHandler(accountPool, cookieJar, proxyPool, {
+    format: chatImageFormat(IMAGES_FORMAT, protocol, origin),
+    streaming: body.stream === true,
+    instructions: turn.instructions,
+  });
+  return handler(c, turn.images ? "edits" : "generations", turn);
+}
 
+function accountImageHandler(
+  accountPool: AccountPool,
+  cookieJar?: CookieJar,
+  proxyPool?: ProxyPool,
+  chat?: { format: FormatAdapter; streaming: boolean; instructions: string },
+) {
+  const streaming = chat?.streaming ?? false;
   const finishAccountImages = async (
     c: Context,
     codexRequest: ProxyRequest["codexRequest"],
     clientModel: string,
     summaryBody: unknown,
   ): Promise<Response> => {
+    if (chat) {
+      codexRequest.instructions = chat.instructions;
+      codexRequest.tool_choice = "required";
+      codexRequest.parallel_tool_calls = false;
+    }
     const proxyReq: ProxyRequest = {
       codexRequest,
       // req.model controls account-plan routing and diagnostics. It must be the
       // configured Codex host model, never the client-only gpt-image-2 name.
       model: codexRequest.model,
-      isStreaming: false,
+      isStreaming: streaming,
       expectsImageGen: true,
     };
 
@@ -222,7 +248,7 @@ export function createImagesRoutes(
       method: c.req.method,
       path: c.req.path,
       model: clientModel,
-      stream: false,
+      stream: streaming,
       request: summarizeRequestForLog("images", summaryBody, {
         ip: getRealClientIp(c, getConfig().server.trust_proxy),
         headers: Object.fromEntries(c.req.raw.headers.entries()),
@@ -234,7 +260,7 @@ export function createImagesRoutes(
       accountPool,
       cookieJar,
       req: proxyReq,
-      fmt: IMAGES_FORMAT,
+      fmt: chat?.format ?? IMAGES_FORMAT,
       proxyPool,
     });
   };
@@ -246,7 +272,7 @@ export function createImagesRoutes(
     return hostModel;
   };
 
-  const runAccountImages = async (c: Context, kind: ImagesRouteKind, rawBody: unknown): Promise<Response> => {
+  return async (c: Context, kind: ImagesRouteKind, rawBody: unknown): Promise<Response> => {
     if (kind === "generations") {
       const parsed = ImageGenerationRequestSchema.safeParse(rawBody);
       if (!parsed.success) return invalidRequest(c, `Invalid request: ${parsed.error.message}`);
@@ -293,7 +319,19 @@ export function createImagesRoutes(
     if (typeof hostModel !== "string") return hostModel;
     return finishAccountImages(c, buildImageEditCodexRequest(parsed.data, hostModel), parsed.data.model, parsed.data);
   };
+}
 
+export function createImagesRoutes(
+  accountPool: AccountPool,
+  cookieJar?: CookieJar,
+  proxyPool?: ProxyPool,
+  clientKeyPool?: ClientKeyPool,
+  upstreamRouter?: UpstreamRouter,
+): Hono {
+  const app = new Hono();
+  app.onError(errorHandler);
+  app.get(chatImagePath, previewImage);
+  const runAccountImages = accountImageHandler(accountPool, cookieJar, proxyPool);
   const dispatchImagesRequest = async (c: Context, kind: ImagesRouteKind, rawBody: unknown): Promise<Response> => {
     const rawModel = isRecord(rawBody) ? nonEmptyString(rawBody.model) : null;
 

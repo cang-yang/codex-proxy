@@ -34,6 +34,7 @@ import { validateClientKeyModel } from "./shared/proxy-handler-utils.js";
 import { resolveDefaultTools, mergeDefaultTools } from "./shared/default-tools.js";
 import { X_OPENCODE_SESSION_HEADER } from "../proxy/opencode-headers.js";
 import { nonEmptyString } from "../proxy/codex-request-context.js";
+import { handleChatImage } from "./images.js";
 
 function makeOpenAIFormat(
   wantReasoning: boolean,
@@ -142,6 +143,9 @@ export function createChatRoutes(
       ? { kind: "codex" as const }
       : { kind: "not-found" as const });
 
+    if (req.model === "gpt-image-2" && (routeMatch.kind === "codex" || !upstreamRouter)) {
+      return handleChatImage(c, "chat", body, accountPool, cookieJar, proxyPool);
+    }
     if (routeMatch.kind === "not-found") {
       c.status(404);
       return c.json(formatModelNotFound(req.model));

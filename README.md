@@ -1,3 +1,10 @@
+> **非官方修改版 · 仅限非商业用途**。基于 icebear0828/codex-proxy，修改了模型发现、聊天生图及部署流程。原许可和免责声明见 [LICENCE](LICENCE)。
+>
+> `gpt-image-2` 支持 Chat Completions 和 Responses。直接发送描述生成图片，附图或保留上一条图片回复可继续编辑。仅处理本轮提示和最近一次图片，不会将普通编程模型自动切换为生图模型。
+> 设置 `IMAGE_CHAT_PUBLIC_ORIGIN` 为实例的 HTTPS 根地址后，返回带随机访问凭证的 Markdown 图片链接，持有链接者均可读取。图片在内存中最多保存一小时（重启或容量不足时提前失效），请及时保存。未配置时返回内嵌图片。
+>
+> `deploy/vps` 分支推送后自动测试并发布按提交编号标记的 Lite 构建包，供 VPS 校验后更新。请勿将运行数据、密钥或机器配置上传到仓库。
+
 <div align="center">
 
   <h1>Codex Proxy</h1>

@@ -13,6 +13,8 @@ import {
 import { triggerImmediateRefresh } from "../models/model-fetcher.js";
 import { toCodexCatalogEntry } from "../models/codex-catalog.js";
 import { getConfig } from "../config.js";
+import type { AccountPool } from "../auth/account-pool.js";
+import { IMAGE_HOST_MODEL_CLIENT_ID, resolveRoutableCodexHostModel } from "../models/routable-model-resolver.js";
 import type { ApiKeyPool } from "../auth/api-key-pool.js";
 import type { ClientKeyPool } from "../auth/client-key-pool.js";
 import { extractProxyApiKey } from "../utils/extract-api-key.js";
@@ -146,8 +148,25 @@ function getLiveCatalog(): CodexModelInfo[] {
   return getModelCatalog().filter((m) => liveIds.has(m.id));
 }
 
-export function createModelRoutes(apiKeyPool?: ApiKeyPool, clientKeyPool?: ClientKeyPool): Hono {
+export function createModelRoutes(
+  apiKeyPool?: ApiKeyPool,
+  clientKeyPool?: ClientKeyPool,
+  accountPool?: Pick<AccountPool, "isAuthenticated">,
+): Hono {
   const app = new Hono();
+
+  // The Images API identifier is a facade, not a chat model or a Codex CLI host.
+  function accountImageModel(): OpenAIModel | undefined {
+    if (!accountPool?.isAuthenticated()) return;
+    const host = getConfig().model.image_host_model ?? "gpt-6.2-sol";
+    if (!resolveRoutableCodexHostModel(host)) return;
+    return {
+      ...toRuntimeOpenAIModel(IMAGE_HOST_MODEL_CLIENT_ID),
+      input_modalities: ["text", "image"],
+      output_modalities: ["image"],
+      supported_endpoints: ["/v1/images/generations", "/v1/images/edits", "/v1/chat/completions", "/v1/responses"],
+    };
+  }
 
   function getClientKeyAllowedModels(c: import("hono").Context): string[] | null {
     if (!clientKeyPool) return null;
@@ -203,6 +222,10 @@ export function createModelRoutes(apiKeyPool?: ApiKeyPool, clientKeyPool?: Clien
       if (!modelsById.has(modelId)) {
         modelsById.set(modelId, toRuntimeOpenAIModel(modelId));
       }
+    }
+    if (!modelsById.has(IMAGE_HOST_MODEL_CLIENT_ID)) {
+      const image = accountImageModel();
+      if (image) modelsById.set(image.id, image);
     }
 
     let data = [...modelsById.values()];
@@ -266,6 +289,10 @@ export function createModelRoutes(apiKeyPool?: ApiKeyPool, clientKeyPool?: Clien
 
     if (apiKeyPool?.hasActiveModel(modelId)) {
       return c.json(toRuntimeOpenAIModel(modelId));
+    }
+    if (modelId === IMAGE_HOST_MODEL_CLIENT_ID) {
+      const image = accountImageModel();
+      if (image) return c.json(image);
     }
 
     c.status(404);

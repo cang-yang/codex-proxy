@@ -18,6 +18,7 @@ import type { ApiKeyPool } from "@src/auth/api-key-pool.js";
 const mockConfig = {
   model: {
     default: "gpt-6.1-sol",
+    image_host_model: "gpt-6.1-sol",
     aliases: {},
     custom_models: [],
   },
@@ -239,5 +240,46 @@ describe("GET /v1/models — OpenAI list shape is unchanged without client_versi
     const res = await app.request("/v1/models?client_version=");
     const body = (await res.json()) as Record<string, unknown>;
     expect(body.object).toBe("list");
+  });
+
+  it("exposes the Images API in OpenAI discovery without making it a Codex chat model", async () => {
+    const app = createModelRoutes(undefined, undefined, { isAuthenticated: () => true });
+    const list = await (await app.request("/v1/models")).json() as { data: CatalogEntry[] };
+    const image = await (await app.request("/v1/models/gpt-image-2")).json();
+    expect(image).toMatchObject({
+      id: "gpt-image-2", object: "model", input_modalities: ["text", "image"],
+      output_modalities: ["image"], supported_endpoints: ["/v1/images/generations", "/v1/images/edits", "/v1/chat/completions", "/v1/responses"],
+    });
+    expect(list.data.filter((m) => m.id === "gpt-image-2")).toEqual([image]);
+    for (const path of ["/v1/models/catalog/codex", "/v1/models?client_version=0.160.0"]) {
+      const native = await (await app.request(path)).json() as { models: CatalogEntry[] };
+      expect(native.models.some((m) => m.slug === "gpt-image-2")).toBe(false);
+    }
+  });
+
+  it("honors image-only and chat-only keys on the list and individual lookup", async () => {
+    const keys = { getByKey: (key: string) => ({ allowed_models: [key] }) } as unknown as ClientKeyPool;
+    const app = createModelRoutes(undefined, keys, { isAuthenticated: () => true });
+    for (const id of ["gpt-image-2", "gpt-6-sol"]) {
+      const headers = { Authorization: `Bearer ${id}` };
+      const list = await (await app.request("/v1/models", { headers })).json() as { data: CatalogEntry[] };
+      expect(list.data.map((m) => m.id)).toEqual([id]);
+      const detail = await app.request("/v1/models/gpt-image-2", { headers });
+      expect(detail.status).toBe(id === "gpt-image-2" ? 200 : 404);
+    }
+  });
+
+  it("does not advertise the account image tool when the pool or host is unavailable", async () => {
+    let authenticated = false;
+    const app = createModelRoutes(undefined, undefined, { isAuthenticated: () => authenticated });
+    expect((await app.request("/v1/models/gpt-image-2")).status).toBe(404);
+    authenticated = true;
+    const original = mockConfig.model.image_host_model;
+    try {
+      mockConfig.model.image_host_model = "gpt-image-2";
+      expect((await app.request("/v1/models/gpt-image-2")).status).toBe(404);
+    } finally {
+      mockConfig.model.image_host_model = original;
+    }
   });
 });

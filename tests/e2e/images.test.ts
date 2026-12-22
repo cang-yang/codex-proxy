@@ -22,6 +22,8 @@ import { Hono } from "hono";
 import { requestId } from "@src/middleware/request-id.js";
 import { errorHandler } from "@src/middleware/error-handler.js";
 import { createImagesRoutes } from "@src/routes/images.js";
+import { createChatRoutes } from "@src/routes/chat.js";
+import { createResponsesRoutes } from "@src/routes/responses.js";
 import { AccountPool } from "@src/auth/account-pool.js";
 import { ClientKeyPool } from "@src/auth/client-key-pool.js";
 import { ClientKeyPersistence } from "@src/auth/client-key-persistence.js";
@@ -66,6 +68,8 @@ function buildApp(opts?: { noAccount?: boolean; clientKeyPool?: ClientKeyPool; r
   const app = new Hono();
   app.use("*", requestId);
   app.onError(errorHandler);
+  app.route("/", createChatRoutes(accountPool, cookieJar, proxyPool, opts?.router as never, clientKeyPool));
+  app.route("/", createResponsesRoutes(accountPool, cookieJar, proxyPool, opts?.router as never, clientKeyPool));
   app.route("/", createImagesRoutes(accountPool, cookieJar, proxyPool, clientKeyPool, opts?.router as never));
   return { app, accountPool, cookieJar, proxyPool, clientKeyPool, tempDir };
 }
@@ -106,6 +110,109 @@ function imagesRequest(body: unknown, app = ctx.app): Promise<Response> {
     body: JSON.stringify(body),
   });
 }
+
+describe("gpt-image-2 over Chat and Responses", () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+  const inline = `data:image/png;base64,${png}`;
+  const chat = "/v1/chat/completions";
+  const responses = "/v1/responses";
+  const user = { role: "user", content: "Draw a dot" };
+  function post(path: string, body: object, key?: string) {
+    return ctx.app.request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify({ model: "gpt-image-2", ...body }),
+    });
+  }
+  beforeEach(() => {
+    vi.stubEnv("IMAGE_CHAT_PUBLIC_ORIGIN", "");
+    setTransportPost(async () => makeTransportResponse(buildImageGenStreamChunks("resp_image", "ig_1", png, "dot")));
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("returns assistant Markdown and reuses that exact image on a follow-up", async () => {
+    const res = await post(chat, { messages: [user], size: "1024x1024" });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const message = body.choices[0].message;
+    expect(message).toEqual({ role: "assistant", content: `![image](${inline})` });
+    expect(body.model).toBe("gpt-image-2");
+    expect(body.usage).toMatchObject({ prompt_tokens: 11, completion_tokens: 11, total_tokens: 22 });
+    expect(JSON.parse(getLastTransportBody()!)).toMatchObject({
+      model: "gpt-5.5", tools: [{ type: "image_generation", size: "1024x1024" }],
+    });
+    const edit = await post(chat, { messages: [user, message, { role: "user", content: "Make it red" }] });
+    expect(edit.status).toBe(200);
+    expect(JSON.parse(getLastTransportBody()!).input[0].content).toEqual([
+      { type: "input_text", text: "Make it red" }, { type: "input_image", image_url: inline },
+    ]);
+  });
+
+  it("returns a time-limited image URL and edits by response id without fetching remote history", async () => {
+    vi.stubEnv("IMAGE_CHAT_PUBLIC_ORIGIN", "https://images.example.org");
+    const res = await post(responses, { input: "Draw a dot" });
+    const body = await res.json();
+    expect(body.status).toBe("completed");
+    const markdown = body.output[0].content[0].text;
+    const url = new URL(markdown.slice(9, -1));
+    expect(url.origin).toBe("https://images.example.org");
+    const preview = await ctx.app.request(url);
+    expect(preview.headers.get("content-type")).toBe("image/png");
+    expect(preview.headers.get("cache-control")).toContain("no-store");
+    expect(Buffer.from(await preview.arrayBuffer()).toString("base64")).toBe(png);
+    expect((await ctx.app.request("/v1/images/preview?id=invalid")).status).toBe(404);
+    const edit = await post(responses, { input: "Blue", previous_response_id: body.id });
+    expect(edit.status).toBe(200);
+    expect(JSON.parse(getLastTransportBody()!).input[0].content[1].image_url).toBe(inline);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3601000);
+    try {
+      expect((await ctx.app.request(url)).status).toBe(404);
+      expect((await post(responses, { input: "Blue", previous_response_id: body.id })).status).toBe(400);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([chat, responses])("streams a complete assistant message for %s with an uploaded picture", async path => {
+    const content = path === chat
+      ? [{ type: "text", text: "Edit" }, { type: "image_url", image_url: { url: inline } }]
+      : [{ type: "input_text", text: "Edit" }, { type: "input_image", image_url: inline }];
+    const res = await post(path, { stream: true, [path === chat ? "messages" : "input"]: [{ role: "user", content }] });
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const data = (await res.text()).split("\n").filter(l => l.startsWith("data: ")).map(l => l.slice(6));
+    expect(JSON.parse(getLastTransportBody()!).input[0].content[1].image_url).toBe(inline);
+    if (path === chat) {
+      expect(data.pop()).toBe("[DONE]");
+      const chunks = data.map(s => JSON.parse(s));
+      expect(chunks.map(c => c.choices[0].delta.content ?? "").join("")).toBe(`![image](${inline})`);
+      expect(chunks.at(-1).choices[0].finish_reason).toBe("stop");
+    } else {
+      const events = data.map(s => JSON.parse(s));
+      expect(events.at(-1).type).toBe("response.completed");
+      expect(events.at(-1).response.output[0].content[0].text).toBe(`![image](${inline})`);
+      expect(events.map(x => x.sequence_number)).toEqual(events.map((_, i) => i));
+    }
+  });
+
+  it("rejects missing input, unsupported n and restricted client keys without generating", async () => {
+    expect((await post(chat, { messages: [] })).status).toBe(400);
+    expect((await post(responses, { input: "dot", n: 2 })).status).toBe(400);
+    getConfig().server.proxy_api_key = "test-secret";
+    const key = ctx.clientKeyPool.createKey({ name: "text-only", allowed_models: ["gpt-5.5"] });
+    expect((await post(chat, { messages: [user] }, key.key)).status).toBe(403);
+    expect((await post(responses, { input: "dot" }, key.key)).status).toBe(403);
+    expect(getMockTransport().post).not.toHaveBeenCalled();
+  });
+
+  it("does not present an empty generation as success", async () => {
+    setTransportPost(async () => makeTransportResponse(sseChunk("response.completed", { response: { output: [] } })));
+    const res = await post(chat, { messages: [user] });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    const failed = await post(responses, { stream: true, input: "dot" });
+    const wire = await failed.text();
+    expect(wire).toContain("error");
+    expect(wire).not.toContain("response.completed");
+    expect(wire).not.toContain("![image]");
+  });
+});
 
 describe("POST /v1/images/generations", () => {
   it("maps an Images request to the configured Codex host and returns b64_json", async () => {

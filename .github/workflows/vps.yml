@@ -1,0 +1,44 @@
+name: Build tested VPS bundle
+on:
+  push:
+    branches: [deploy/vps]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: personal-vps
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.repository == 'cang-yang/codex-proxy' && github.ref == 'refs/heads/deploy/vps'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm --prefix web ci
+      - run: npm run build:web
+      - run: npx --no-install tsc --noEmit
+      - run: npx --no-install vitest run tests/e2e/images.test.ts tests/unit/routes/models-client-version.test.ts tests/integration/proxy-handler.test.ts --silent --maxWorkers=2 --minWorkers=1
+      - run: npm --prefix packages/electron run build
+      - name: Package Lite application
+        run: |
+          cp packages/electron/dist-electron/server.mjs server-bundle.mjs
+          node --check server-bundle.mjs
+          test -s public/index.html
+          tar -czf lite.tar.gz server-bundle.mjs public LICENCE Dockerfile.personal
+          sha256sum lite.tar.gz > SHA256SUMS
+      - name: Publish tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "vps-$GITHUB_SHA" --target "$GITHUB_SHA" --prerelease \
+            --title "Modified Lite build ${GITHUB_SHA:0:12}" \
+            --notes "Unofficial non-commercial build. See included LICENCE." lite.tar.gz SHA256SUMS

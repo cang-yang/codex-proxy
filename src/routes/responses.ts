@@ -36,6 +36,7 @@ import {
 } from "../proxy/openai-subagent.js";
 import { PASSTHROUGH_FORMAT } from "./responses-passthrough.js";
 import { handleCompact } from "./responses-compact.js";
+import { handleChatImage } from "./images.js";
 import { handleCodexAuxiliaryJson } from "./codex-auxiliary.js";
 import {
   supportsCodexAuxiliaryJson,
@@ -163,6 +164,10 @@ export function createResponsesRoutes(
         ? { kind: "codex" as const }
         : { kind: "not-found" as const });
 
+    if (rawModel === "gpt-image-2" && !c.req.path.endsWith("/review") &&
+        (routeMatch.kind === "codex" || !upstreamRouter)) {
+      return handleChatImage(c, "responses", body, accountPool, cookieJar, proxyPool);
+    }
     if (routeMatch.kind === "not-found") {
       c.status(404);
       return c.json({
