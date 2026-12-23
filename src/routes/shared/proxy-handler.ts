@@ -30,6 +30,9 @@ import { acquireAccount, releaseAccount } from "./account-acquisition.js";
 import { handleCodexApiError } from "./proxy-error-handler.js";
 import { handleStreaming } from "./streaming-handler.js";
 import { handleNonStreaming } from "./non-streaming-handler.js";
+import { classifyImageFailure } from "./image-failure.js";
+import { updateLogEntry } from "../../logs/entry.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { annotateImageGenOutcome, buildCodexApi } from "./proxy-handler-utils.js";
 import { handleDirectRequest } from "./direct-request-handler.js";
 import { ResponsesUpstream } from "../../proxy/responses-upstream.js";
@@ -61,7 +64,7 @@ import {
 } from "./proxy-retry-recovery.js";
 import { classifyRetryAction } from "./proxy-retry-classifier.js";
 import { peekConversationQuarantine, recordConversationQuarantine } from "../../proxy/conversation-quarantine.js";
-import { extractPolicyErrorCode } from "../../proxy/policy-rejection.js";
+import { extractPolicyErrorCode, readPolicyGuardSettings } from "../../proxy/policy-rejection.js";
 import { buildProxySessionContext } from "./proxy-session-context.js";
 import { staggerIfNeeded } from "./proxy-stagger.js";
 import { sendProxyUpstreamAttempt } from "./proxy-upstream-attempt.js";
@@ -376,8 +379,14 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
       poolKeySuffix: recoveryWsKeySuffix,
     });
 
-  for (;;) {
+  const imageRequest = fmt.tag === "Images";
+  const started = Date.now();
+  for (let attempt = 1; ; attempt++) {
     try {
+      if (imageRequest && (abortController.signal.aborted || c.req.raw.signal.aborted)) {
+        releaseAccount(accountPool, entryId, undefined, released);
+        return respondWithProxyError({ c, req, fmt, status: 499, message: "Image request cancelled." });
+      }
       const { rawResponse, upstreamTurnState } = await sendProxyUpstreamAttempt({
         accountPool,
         api: codexApi,
@@ -392,10 +401,12 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
         conversationId: sessionContext.chainConversationId,
         implicitResumeActive: implicitResume.isActive(),
         resumeReason: implicitResume.resumeReasonForAttempt(),
+        // Avoid multiplying transport retries by account retries.
+        retryOptions: imageRequest ? { maxRetries: 0 } : undefined,
       });
 
       // ── Streaming path ──
-      if (req.isStreaming) {
+      if (req.isStreaming && !imageRequest) {
         return handleStreaming({
           c,
           accountPool,
@@ -447,6 +458,32 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
         chainAdvanceTicket,
       });
     } catch (err) {
+      if (imageRequest) {
+        const failure = classifyImageFailure(err);
+        if (failure) {
+          const retry = failure.reason === "unavailable" && failure.phase === "waiting"
+            && attempt === 1 && !abortController.signal.aborted;
+          const summary = `reason=${failure.reason} phase=${failure.phase} attempt=${attempt} elapsed_ms=${Date.now() - started}`;
+          console.warn(`[Images] rid=${requestId} ${summary} retry=${retry}`);
+          if (retry) {
+            await delay(750, undefined, { signal: abortController.signal }).catch(() => {});
+            recoveryWsKeySuffix = `image-retry-${requestId}`;
+            continue;
+          }
+          if (failure.reason === "filtered" && readPolicyGuardSettings().enabled) {
+            recordConversationQuarantine({
+              conversationId: sessionContext.chainConversationId,
+              input: req.codexRequest.input,
+              code: failure.code,
+              message: failure.message,
+            });
+          }
+          releaseAccount(accountPool, entryId, annotateImageGenOutcome(undefined, true), released);
+          updateLogEntry(requestId, { status: failure.status, error: `${failure.message} ${summary}` });
+          c.status(failure.status);
+          return c.json(failure.toBody(attempt));
+        }
+      }
       invalidateRejectedPreviousResponse({
         err,
         previousResponseId: req.codexRequest.previous_response_id,
@@ -586,6 +623,7 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
 
           const errorRetryTransition = applyProxyErrorRetryTransition({
             accountPool, entryId,
+            stopRetry: imageRequest && (attempt >= 2 || abortController.signal.aborted),
             model: req.codexRequest.model,
             serviceTier: req.codexRequest.service_tier,
             triedEntryIds, tag: fmt.tag,

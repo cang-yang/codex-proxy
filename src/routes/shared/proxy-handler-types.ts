@@ -88,6 +88,8 @@ export interface FormatCollectTranslatorResult {
   response: unknown;
   usage: UsageInfo;
   responseId: string | null;
+  /** Emit an already validated result using the client's streaming protocol. */
+  toSSE?: () => ReadableStream<Uint8Array>;
 }
 
 /** Format-specific adapter provided by each route. */

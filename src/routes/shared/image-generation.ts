@@ -8,11 +8,9 @@
 import { z } from "zod";
 import type { UpstreamAdapter } from "../../proxy/upstream-adapter.js";
 import type { CodexResponsesRequest } from "../../proxy/codex-api.js";
-import {
-  iterateCodexEvents,
-  type ExtractedEvent,
-  type UsageInfo,
-} from "../../translation/codex-event-extractor.js";
+import type { UsageInfo } from "../../translation/codex-event-extractor.js";
+import { extractCodexError, parseCodexEvent } from "../../types/codex-events.js";
+import { ImageFailure, isImagePolicyError, type ImagePhase } from "./image-failure.js";
 import { codexApiErrorFromEvent } from "../../translation/codex-api-error-from-event.js";
 import type {
   FormatCollectTranslatorResult,
@@ -178,19 +176,6 @@ export function validateImagePngCompression(
   return null;
 }
 
-export const IMAGE_GENERATION_FAILED_CODE = "image_generation_failed";
-export const IMAGE_GENERATION_EMPTY_RESULT_MESSAGE =
-  "Upstream returned no image_generation_call.result";
-
-export class ImageGenerationEmptyResultError extends Error {
-  readonly code = IMAGE_GENERATION_FAILED_CODE;
-
-  constructor() {
-    super(IMAGE_GENERATION_EMPTY_RESULT_MESSAGE);
-    this.name = "ImageGenerationEmptyResultError";
-  }
-}
-
 /**
  * 将 Images 请求转换为 Codex Responses 请求。
  * `hostModel` 必须来自显式服务端配置；客户端传入的 gpt-image-2 只是
@@ -286,19 +271,6 @@ function parseImageGenerationCall(value: unknown): ImageGenerationCall | null {
   };
 }
 
-function extractCompletedOutputImage(event: ExtractedEvent): ImageGenerationCall | null {
-  if (event.typed.type !== "response.completed") return null;
-  const response = event.typed.response;
-  if (!isRecord(response) || !Array.isArray(response.output)) {
-    return null;
-  }
-  for (const item of response.output) {
-    const call = parseImageGenerationCall(item);
-    if (call) return call;
-  }
-  return null;
-}
-
 /**
  * 收集 Responses SSE 中的最终图片结果并包装成标准 Images JSON。
  * partial_image 事件刻意不向客户端单独暴露：Images generations 是非流式接口，
@@ -312,45 +284,106 @@ export async function collectImageGenerationResponse(options: {
   let responseId: string | null = null;
   let usage: UsageInfo = { input_tokens: 0, output_tokens: 0 };
   let image: ImageGenerationCall | null = null;
-  let responseCompleted = false;
+  let phase: ImagePhase = "waiting";
+  let completed = false;
+  let text = false;
+  let refused = false;
+  let toolFailed = false;
+  let imageId: string | undefined;
 
-  for await (const event of iterateCodexEvents(options.api, options.response)) {
-    if (event.responseId) responseId = event.responseId;
-    if (event.usage) usage = event.usage;
-    if (event.error) throw codexApiErrorFromEvent(event.error);
+  function inspectPart(part: unknown) {
+    if (!isRecord(part)) return;
+    if (part.type === "refusal") refused = true;
+    if (part.type === "output_text" && part.text) text = true;
+  }
 
-    if (event.typed.type === "response.output_item.done" && !responseCompleted) {
-      const eventImage = event.imageGenerationDone;
-      if (eventImage && eventImage.result.length > 0 && image === null) {
-        image = eventImage;
-      }
-    }
-    if (event.typed.type === "response.completed") {
-      responseCompleted = true;
-      const response = event.typed.response;
-      // Real upstream `response.completed` events routinely carry an empty
-      // `output: []` even for a fully successful image generation — the
-      // actual image only ever appears once, on the earlier
-      // `output_item.done` event (confirmed against the live Codex Responses
-      // API; see PR discussion). An empty/missing output array therefore
-      // means "not repeated here", not "explicitly no image" — it must NOT
-      // clear an already-found result.
-      // A *non-empty* output array is authoritative, though: if upstream
-      // bothers to enumerate the final items and none of them is an image,
-      // that is a genuine failure signal and must override any earlier
-      // (now known stale) output_item.done result.
-      if (isRecord(response) && Array.isArray(response.output) && response.output.length > 0) {
-        image = extractCompletedOutputImage(event);
-      }
+  function inspectItem(item: unknown) {
+    if (!isRecord(item)) return;
+    inspectPart(item);
+    if (Array.isArray(item.content)) item.content.forEach(inspectPart);
+    if (item.type !== "image_generation_call") return;
+    if (item.error && isImagePolicyError(extractCodexError(item))) throw new ImageFailure("filtered", phase);
+    if (item.status === "failed" || item.error || item.status === "incomplete") toolFailed = true;
+  }
+
+  async function* events() {
+    try {
+      yield* options.api.parseStream(options.response);
+    } catch {
+      // A socket reset while reading is not a safe-to-replay empty response.
+      throw new ImageFailure("interrupted", phase);
     }
   }
 
-  // An image item before the terminal event is only an intermediate result.
-  // Never return it as a successful Images response when the upstream stream
-  // was truncated or ended without response.completed.
-  if (!responseCompleted || !image || image.result.length === 0) {
-    throw new ImageGenerationEmptyResultError();
+  // Read lifecycle markers directly: partial_image can contain megabytes of
+  // private data and must not go through the generic unknown-event logger.
+  for await (const raw of events()) {
+    const data = isRecord(raw.data) ? raw.data : {};
+    const type = raw.event || (typeof data.type === "string" ? data.type : "");
+    const event = parseCodexEvent({ event: type, data });
+    const response = isRecord(data.response) ? data.response : {};
+    if ("response" in event) {
+      responseId = event.response.id ?? responseId;
+      usage = event.response.usage ?? usage;
+      if (Array.isArray(event.response.output)) event.response.output.forEach(inspectItem);
+    }
+    if (type === "response.refusal.delta" || type === "response.refusal.done") refused = true;
+    if ("part" in event) inspectPart(event.part);
+    if (event.type === "response.output_text.delta" || event.type === "response.output_text.done") text = true;
+    if (type === "response.image_generation_call.in_progress" && phase === "waiting") phase = "in_progress";
+    if (type === "response.image_generation_call.generating" || type === "response.image_generation_call.partial_image") {
+      phase = "generating";
+    }
+    if (type === "response.image_generation_call.completed") phase = "completed";
+    if (type === "response.image_generation_call.failed") toolFailed = true;
+    if (event.type === "response.output_item.added" && event.item.type === "image_generation_call" && phase === "waiting") {
+      phase = "in_progress";
+    }
+    if (event.type === "response.output_item.done") {
+      inspectItem(data.item);
+      const found = parseImageGenerationCall(event.item);
+      if (found && !image) {
+        image = found;
+        imageId = event.item.id;
+        phase = "result";
+      }
+    }
+    const reason = isRecord(response.incomplete_details) ? response.incomplete_details.reason : undefined;
+    if (reason === "content_filter") throw new ImageFailure("filtered", phase);
+    if (refused) throw new ImageFailure("refused", phase);
+    if (event.type === "error" || event.type === "response.failed" || response.error || data.error) {
+      const error = extractCodexError(data);
+      if (isImagePolicyError(error)) throw new ImageFailure("filtered", phase);
+      if (phase !== "waiting" || image || text || toolFailed || usage.image_output_tokens) {
+        throw new ImageFailure("tool_failed", phase);
+      }
+      if (["server_error", "server_is_overloaded", "temporarily_unavailable"].includes(error.code)) {
+        throw new ImageFailure("unavailable", phase);
+      }
+      throw codexApiErrorFromEvent(error);
+    }
+    if (event.type === "response.incomplete" || response.status === "incomplete") {
+      throw new ImageFailure("incomplete", phase);
+    }
+    if (response.status === "failed" || response.status === "cancelled") throw new ImageFailure("tool_failed", phase);
+    if (event.type === "response.completed") {
+      completed = true;
+      const output = event.response.output;
+      // Empty output is normal. A compact final item may repeat only the ID;
+      // reuse an earlier result only for that same explicitly completed item.
+      if (Array.isArray(output) && output.length) {
+        const final = output.map(parseImageGenerationCall).find(Boolean);
+        const same = imageId && output.some(item => isRecord(item) && item.type === "image_generation_call"
+          && item.id === imageId && item.status === "completed" && item.result == null);
+        image = final ?? (same ? image : null);
+      }
+      break;
+    }
   }
+
+  if (toolFailed) throw new ImageFailure("tool_failed", phase);
+  if (!completed) throw new ImageFailure("interrupted", phase);
+  if (!image) throw new ImageFailure(text ? "text_only" : "missing_result", phase);
 
   return {
     response: {

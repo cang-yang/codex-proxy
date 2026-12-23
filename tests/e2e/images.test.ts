@@ -18,6 +18,7 @@ import { buildImageGenStreamChunks, buildTextStreamChunks, sseChunk } from "@hel
 import { createValidJwt } from "@helpers/jwt.js";
 
 import { getConfig } from "@src/config.js";
+import { createWebSocketResponse } from "@src/proxy/ws-transport.js";
 import { Hono } from "hono";
 import { requestId } from "@src/middleware/request-id.js";
 import { errorHandler } from "@src/middleware/error-handler.js";
@@ -89,6 +90,7 @@ beforeEach(() => {
     )),
   );
   vi.mocked(getMockTransport().post).mockClear();
+  vi.mocked(createWebSocketResponse).mockClear();
   ctx = buildApp();
 });
 
@@ -102,6 +104,10 @@ afterEach(() => {
     // cleanup
   }
 });
+
+function attempts() {
+  return vi.mocked(getMockTransport().post).mock.calls.length + vi.mocked(createWebSocketResponse).mock.calls.length;
+}
 
 function imagesRequest(body: unknown, app = ctx.app): Promise<Response> {
   return app.request("/v1/images/generations", {
@@ -211,6 +217,133 @@ describe("gpt-image-2 over Chat and Responses", () => {
     expect(wire).toContain("error");
     expect(wire).not.toContain("response.completed");
     expect(wire).not.toContain("![image]");
+  });
+
+  it.each([chat, responses])("does not commit 200 or retry when generation stops mid-stream: %s", async path => {
+    setTransportPost(async () => makeTransportResponse(
+      sseChunk("response.image_generation_call.in_progress", {})
+      + sseChunk("response.image_generation_call.generating", {}),
+    ));
+    const res = await post(path, { stream: true, [path === chat ? "messages" : "input"]: [user] });
+    expect(res.status).toBe(502);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect((await res.json()).error).toMatchObject({ reason: "interrupted", phase: "generating", attempts: 1 });
+    expect(attempts()).toBe(1);
+    expect(ctx.accountPool.getAllEntries()[0].usage.image_request_failed_count).toBe(1);
+  });
+
+  it.each([
+    ["response.incomplete", { response: { incomplete_details: { reason: "content_filter" } } }, 400, "filtered"],
+    ["response.incomplete", { response: { incomplete_details: { reason: "max_output_tokens" } } }, 502, "incomplete"],
+    ["response.failed", { response: { error: { code: "content_policy_violation", message: "private" } } }, 400, "filtered"],
+    ["response.completed", { response: { output: [{ type: "message", content: [{ type: "refusal", refusal: "private" }] }] } }, 400, "refused"],
+    ["response.completed", { response: { output: [{ type: "message", content: [{ type: "output_text", text: "private" }] }] } }, 502, "text_only"],
+    ["response.completed", { response: { output: [{ type: "image_generation_call", result: "private" }] } }, 502, "invalid_image"],
+    ["response.completed", { response: { output: [] } }, 502, "missing_result"],
+  ] as const)("classifies %s (case %#) without replaying or exposing content", async (event, data, status, reason) => {
+    setTransportPost(async () => makeTransportResponse(sseChunk(event, data)));
+    const res = await post(chat, { messages: [{ ...user, content: `scene-${reason}-${event}` }], stream: true });
+    expect(res.status).toBe(status);
+    const body = await res.json();
+    expect(body.error.reason).toBe(reason);
+    expect(JSON.stringify(body)).not.toContain("private");
+    expect(attempts()).toBe(1);
+  });
+
+  it("reuses a completed result only for the same tool item", async () => {
+    for (const id of ["ig_1", "ig_2"]) {
+      setTransportPost(async () => makeTransportResponse(
+        sseChunk("response.output_item.done", { item: { type: "image_generation_call", id: "ig_1", result: png } })
+        + sseChunk("response.completed", { response: { output: [{ type: "image_generation_call", id, status: "completed" }] } }),
+      ));
+      const res = await post(chat, { messages: [user] });
+      expect(res.status).toBe(id === "ig_1" ? 200 : 502);
+    }
+    expect(attempts()).toBe(2);
+  });
+
+  it("recovers once from explicit overload before generation and streams one completed image", async () => {
+    let calls = 0;
+    setTransportPost(async () => ++calls === 1
+      ? makeTransportResponse(sseChunk("response.failed", { response: { error: { code: "server_is_overloaded" } } }))
+      : makeTransportResponse(buildImageGenStreamChunks("resp_image", "ig_1", png, "dot")));
+    const res = await post(chat, { messages: [user], stream: true });
+    expect(res.status).toBe(200);
+    expect((await res.text()).match(/\[DONE\]/g)).toHaveLength(1);
+    expect(calls).toBe(2);
+    const usage = ctx.accountPool.getAllEntries()[0].usage;
+    expect(usage.image_request_count).toBe(1);
+    expect(usage.image_request_failed_count ?? 0).toBe(0);
+  });
+
+  it("caps repeated 503s across transport and collector", async () => {
+    setTransportPost(async () => makeErrorTransportResponse(503, "busy"));
+    const res = await post(responses, { input: "draw a tree", stream: true });
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toMatchObject({ reason: "unavailable", attempts: 2 });
+    expect(attempts()).toBe(2);
+  });
+
+  it("does not replay a server error after the tool starts", async () => {
+    setTransportPost(async () => makeTransportResponse(sseChunk("response.image_generation_call.generating", {})
+      + sseChunk("response.failed", { response: { error: { code: "server_error" } } })));
+    const res = await post(chat, { messages: [user] });
+    expect((await res.json()).error.reason).toBe("tool_failed");
+    expect(attempts()).toBe(1);
+  });
+
+  it("does not fall back to HTTP after losing a WebSocket acknowledgement", async () => {
+    setTransportPost(async () => { throw new Error("private socket failure"); });
+    const res = await post(chat, { messages: [user], stream: true });
+    expect(res.status).toBe(502);
+    expect((await res.json()).error.reason).toBe("interrupted");
+    expect(attempts()).toBe(1);
+  });
+
+  it("retains the generation phase on a socket reset, without leaking the cause", async () => {
+    vi.mocked(createWebSocketResponse).mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sseChunk("response.image_generation_call.generating", {})));
+        setTimeout(() => controller.error(new Error("private")), 20);
+      },
+    })));
+    const res = await post(responses, { input: "draw a turtle", stream: true });
+    const body = await res.json();
+    expect(body.error).toMatchObject({ phase: "generating", reason: "interrupted" });
+    expect(JSON.stringify(body)).not.toContain("private");
+    expect(attempts()).toBe(1);
+  });
+
+  it("shares one retry budget between account selection and a new request", async () => {
+    for (const index of [1, 2]) ctx.accountPool.addAccount(createValidJwt({
+      accountId: `acct-img-${index}`, email: `img-${index}@test.com`, planType: "plus",
+    }));
+    setTransportPost(async () => makeErrorTransportResponse(429, JSON.stringify({ detail: "Rate limited" })));
+    const res = await post(chat, { messages: [user], stream: true });
+    expect(res.status).toBe(429);
+    expect(attempts()).toBe(2);
+  });
+
+  it("does not retry when the client disconnects", async () => {
+    const client = new AbortController();
+    setTransportPost(async () => {
+      client.abort();
+      return makeErrorTransportResponse(503, "busy");
+    });
+    await ctx.app.request(chat, { method: "POST", signal: client.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-image-2", messages: [user] }) });
+    expect(attempts()).toBe(1);
+  });
+
+  it("rejects explicit text probes without blocking legitimate short or quoted prompts", async () => {
+    const probe = await post(chat, { messages: [{ role: "user", content: "只回复 OK，不要解释" }] });
+    expect(probe.status).toBe(400);
+    expect((await probe.json()).error.code).toBe("image_prompt_required");
+    expect(attempts()).toBe(0);
+    for (const input of ["猫", "画一个写着「只回复 OK」的标牌"]) {
+      expect((await post(responses, { input })).status).toBe(200);
+    }
   });
 });
 

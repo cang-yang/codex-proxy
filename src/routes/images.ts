@@ -40,14 +40,11 @@ import {
   collectImageGenerationResponse,
   convertMultipartEditsBody,
   validateImagePngCompression,
-  IMAGE_GENERATION_EMPTY_RESULT_MESSAGE,
-  IMAGE_GENERATION_FAILED_CODE,
   ImageGenerationRequestSchema,
   ImageEditRequestSchema,
 } from "./shared/image-generation.js";
 
 function formatImagesError(status: number, message: string): unknown {
-  const isImageFailure = message === IMAGE_GENERATION_EMPTY_RESULT_MESSAGE;
   const isRateLimit = status === 429;
   return {
     error: {
@@ -58,13 +55,11 @@ function formatImagesError(status: number, message: string): unknown {
           ? "invalid_request_error"
           : "server_error",
       param: null,
-      code: isImageFailure
-        ? IMAGE_GENERATION_FAILED_CODE
-        : isRateLimit
-          ? "rate_limit_exceeded"
-          : status >= 500
-            ? "codex_api_error"
-            : "invalid_request",
+      code: isRateLimit
+        ? "rate_limit_exceeded"
+        : status >= 500
+          ? "codex_api_error"
+          : "invalid_request",
     },
   };
 }
@@ -205,6 +200,16 @@ export function handleChatImage(
     turn = imageTurn(body, protocol, origin);
   } catch (error) {
     return invalidRequest(c, error instanceof Error ? error.message : "Invalid image prompt");
+  }
+  // Do not spend an image on explicit text-only health probes. Never fake
+  // success, classify by length alone, or intercept a follow-up/edit.
+  const turns = protocol === "chat" ? body.messages : body.input;
+  if (!turn.images && !turn.instructions && (typeof turns === "string" || (Array.isArray(turns) && turns.length === 1))
+    && /^(?:(?:请)?只(?:需)?(?:回复|返回)\s*[:：]?\s*["“]?ok["”]?(?:[，,]?\s*(?:不要解释|不要多说|即可))?|(?:only (?:reply|respond)(?: with)?|(?:reply|respond)(?: with)? only) ["']?ok["']?)[.!。！]?$/i.test(turn.prompt)) {
+    return c.json({ error: {
+      type: "invalid_request_error", code: "image_prompt_required",
+      message: "此模型用于生图，请描述要生成的画面。仅检查服务连通性请使用 GET /health。",
+    } }, 400);
   }
   const handler = accountImageHandler(accountPool, cookieJar, proxyPool, {
     format: chatImageFormat(IMAGES_FORMAT, protocol, origin),

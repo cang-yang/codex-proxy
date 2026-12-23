@@ -49,6 +49,7 @@ export function buildWsPoolContext(
       options.poolKeySuffix,
     ].filter((part): part is string => Boolean(part)).join(":"),
     entryId,
+    ...(options.tag === "Images" ? { noReplay: true } : {}),
     onDecision: (decision) => {
       const ridShort = options.requestId.slice(0, 8);
       const wsTag = decision.kind === "bypass"

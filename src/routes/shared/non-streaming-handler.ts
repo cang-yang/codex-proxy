@@ -28,6 +28,7 @@ import { relayCodexTurnState } from "./codex-turn-state.js";
 import { recordClientKeyUsage } from "./proxy-handler-utils.js";
 import { updateLogEntry } from "../../logs/entry.js";
 import { calculateLogMetrics } from "../../logs/metrics.js";
+import { ImageFailure } from "./image-failure.js";
 
 
 const MAX_EMPTY_RETRIES = 2;
@@ -164,8 +165,17 @@ export async function handleNonStreaming(options: HandleNonStreamingOptions): Pr
         accountPool.getEntry(currentEntryId)?.cachedQuota,
       );
       relayCodexTurnState(c, currentRawResponse, fmt.tag);
+      if (req.isStreaming && result.toSSE) {
+        c.header("Content-Type", "text/event-stream; charset=utf-8");
+        c.header("Cache-Control", "no-cache, no-transform");
+        c.header("X-Accel-Buffering", "no");
+        return c.body(result.toSSE());
+      }
       return c.json(result.response);
     } catch (collectErr) {
+      // The image retry budget is owned by the outer loop. Do not release
+      // the account here if it is about to be reused.
+      if (collectErr instanceof ImageFailure) throw collectErr;
       if (conversationId && variantHash && containsInvalidEncryptedContentSignal(collectErr)) {
         evictReasoningReplayIdentity();
       }

@@ -284,7 +284,7 @@ export class CodexApi {
         // usage_limit_reached → CodexApiError(429)) must reach the
         // proxy-handler's rotation flow on the SAME account, not retry
         // via HTTP — HTTP would just hit the same quota.
-        if (err instanceof CodexApiError) {
+        if (err instanceof CodexApiError || poolCtx?.noReplay) {
           throw err;
         }
         const msg = err instanceof Error ? err.message : String(err);

@@ -163,6 +163,8 @@ export interface WsCreateRequest {
  *  tries to reuse a pooled WS for `(entryId, poolKey)` before falling back
  *  to opening a fresh one-shot connection. */
 export interface WsPoolContext {
+  /** A lost acknowledgement may still have started a billable image job. */
+  noReplay?: boolean;
   pool: WsConnectionPool;
   poolKey: string;
   entryId: string;
@@ -330,7 +332,7 @@ export async function createWebSocketResponse(
       } catch (err) {
         // With full input and no previous_response_id, a pre-response failure
         // on a reused WS is safe to replay once on a fresh one-shot.
-        if (err instanceof WsReusedConnectionError) {
+        if (err instanceof WsReusedConnectionError && !poolCtx.noReplay) {
           poolCtx.onDecision?.({ kind: "retry-after-stale-reuse", wsId: acquired.ws.id });
           return openOneShotWs(wsUrl, headers, request, signal, proxyUrl, onRateLimits);
         }

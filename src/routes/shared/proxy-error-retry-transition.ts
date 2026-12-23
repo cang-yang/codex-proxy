@@ -40,6 +40,8 @@ export interface ApplyProxyErrorRetryTransitionOptions {
   restoreImplicitResumeRequest: () => void;
   modelRetried: boolean;
   expectsImageGen?: boolean;
+  /** Apply pool state/release, but do not acquire another account. */
+  stopRetry?: boolean;
   cookieJar?: CookieJar;
   proxyPool?: ProxyPool;
 }
@@ -75,6 +77,15 @@ export function applyProxyErrorRetryTransition(
 
   if (decision.releaseBeforeRetry) {
     releaseAccount(accountPool, entryId, annotateImageGenOutcome(undefined, expectsImageGen), released);
+  }
+  if (options.stopRetry) {
+    return {
+      action: "respond",
+      status: decision.status,
+      message: decision.message,
+      ...(decision.useFormat429 ? { useFormat429: true } : {}),
+      modelRetried,
+    };
   }
   restoreImplicitResumeRequest();
   const nextModelRetried = decision.markModelRetried ? true : modelRetried;

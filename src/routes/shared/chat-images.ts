@@ -3,7 +3,8 @@ import type { Context } from "hono";
 import { isRecord } from "../../translation/shared-utils.js";
 import type { UsageInfo } from "../../translation/codex-event-extractor.js";
 import { IMAGE_HOST_MODEL_CLIENT_ID as model } from "../../models/routable-model-resolver.js";
-import { collectImageGenerationResponse, ImageGenerationEmptyResultError } from "./image-generation.js";
+import { collectImageGenerationResponse } from "./image-generation.js";
+import { ImageFailure } from "./image-failure.js";
 import type { FormatAdapter, FormatCollectTranslatorOptions } from "./proxy-handler-types.js";
 
 export const chatImagePath = "/v1/images/preview";
@@ -53,13 +54,13 @@ export function previewImage(c: Context): Response {
 }
 
 function publishImage(base64: string, origin: string, responseId?: string): string {
-  if (base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error("Image too large for chat delivery");
+  if (base64.length > Math.ceil(maxBytes / 3) * 4) throw new ImageFailure("invalid_image", "result");
   const data = Buffer.from(base64, "base64");
   const mime = data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" ? "image/png"
     : data.subarray(0, 3).toString("hex") === "ffd8ff" ? "image/jpeg"
     : data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : "";
   if (!mime || data.length > maxBytes || data.toString("base64") !== base64) {
-    throw new Error("Invalid upstream image data");
+    throw new ImageFailure("invalid_image", "result");
   }
   if (!origin) return `data:${mime};base64,${base64}`;
   for (const oldest of images.keys()) {
@@ -172,7 +173,7 @@ export function chatImageFormat(base: FormatAdapter, protocol: ImageProtocol, or
   async function collect(options: FormatCollectTranslatorOptions) {
     const result = await collectImageGenerationResponse(options);
     const image = (result.response as { data: { b64_json: string }[] }).data[0];
-    if (!image?.b64_json) throw new ImageGenerationEmptyResultError();
+    if (!image?.b64_json) throw new ImageFailure("missing_result", "completed");
     const text = `![image](${publishImage(image.b64_json, origin, chat ? undefined : id)})`;
     const usage = usageFor(protocol, result.usage);
     const message = { ...item, status: "completed", content: [{ ...part, text }] };
@@ -180,18 +181,21 @@ export function chatImageFormat(base: FormatAdapter, protocol: ImageProtocol, or
       ? { ...chatEnvelope, object: "chat.completion", choices: [{ index: 0, finish_reason: "stop",
           message: { role: "assistant", content: text } }], usage }
       : { ...envelope, status: "completed", output: [message], usage };
-    return { ...result, response, text, message };
-  }
-  let sequence = 0;
-  const event = (type: string, data: object) =>
-    `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: sequence++, ...data })}\n\n`;
-  return {
-    ...base,
-    collectTranslator: collect,
-    formatStreamError: chat ? base.formatStreamError : (_status, message) => event("response.failed", {
-      response: { ...envelope, output: [], status: "failed", error: { code: "image_generation_failed", message } },
-    }),
-    async *streamTranslator(options) {
+    function toSSE() {
+      const frames = render();
+      const encoder = new TextEncoder();
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const frame = frames.next();
+          if (frame.done) controller.close();
+          else controller.enqueue(encoder.encode(frame.value));
+        },
+      });
+    }
+    function* render() {
+      let sequence = 0;
+      const event = (type: string, data: object) =>
+        `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: sequence++, ...data })}\n\n`;
       const chunk = (delta: object, finish: string | null = null, usage?: object) =>
         `data: ${JSON.stringify({ ...chatEnvelope, object: "chat.completion.chunk",
           choices: [{ index: 0, delta, finish_reason: finish }], usage })}\n\n`;
@@ -201,28 +205,24 @@ export function chatImageFormat(base: FormatAdapter, protocol: ImageProtocol, or
         const pending = { ...envelope, status: "in_progress", output: [] };
         yield event("response.created", { response: pending });
         yield event("response.in_progress", { response: pending });
-      }
-      const result = await collect(options);
-      options.onUsage(result.usage);
-      if (result.responseId) options.onResponseId(result.responseId);
-      options.onResponseCompleted?.(result.responseId ?? undefined);
-      if (!chat) {
         yield event("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
         yield event("response.content_part.added", { ...pos, part: { ...part, text: "" } });
       }
-      for (let i = 0; i < result.text.length; i += 8192) {
-        const delta = result.text.slice(i, i + 8192);
+      for (let i = 0; i < text.length; i += 8192) {
+        const delta = text.slice(i, i + 8192);
         yield chat ? chunk({ content: delta }) : event("response.output_text.delta", { ...pos, delta });
       }
       if (chat) {
-        yield chunk({}, "stop", result.response.usage);
+        yield chunk({}, "stop", usage);
         yield "data: [DONE]\n\n";
       } else {
-        yield event("response.output_text.done", { ...pos, text: result.text });
-        yield event("response.content_part.done", { ...pos, part: result.message.content[0] });
-        yield event("response.output_item.done", { output_index: 0, item: result.message });
-        yield event("response.completed", { response: result.response });
+        yield event("response.output_text.done", { ...pos, text });
+        yield event("response.content_part.done", { ...pos, part: message.content[0] });
+        yield event("response.output_item.done", { output_index: 0, item: message });
+        yield event("response.completed", { response });
       }
-    },
-  };
+    }
+    return { ...result, response, toSSE };
+  }
+  return { ...base, collectTranslator: collect };
 }
