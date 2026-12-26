@@ -12,49 +12,9 @@
 
 ## [v2.1.x](https://github.com/icebear0828/codex-proxy/releases?q=2.1) - 2026-09-01 至今
 
-### Changed
-
-- 默认兜底模型 `model.default` 升级为 `gpt-6.3-astra`，默认图像宿主模型 `model.image_host_model` 升级为 `gpt-6.2-sol`，默认客户端版本同步至 `26.1209.21633`（build `38623`）。（`config/default.yaml`、`src/config-schema.ts`、`src/routes/images.ts`）
-- 更新本地定价表 `config/model-pricing.yaml`：新增 `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.2-astra`（含短别名）定价，并同步 `gpt-6.1-sol` / `gpt-6.1-terra` / `gpt-6-sol` / `gpt-6-luna` 最新官方降价。（`config/model-pricing.yaml`）
-- Dashboard Anthropic Setup 预设与 API Key 兜底目录同步至 `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6-luna`，五语 README 与 API 文档对齐官方最新目录。（`web/src/components/AnthropicSetup.tsx`、`web/src/components/GeneralSettings.tsx`、`src/auth/api-key-catalog.ts`、`README*.md`、`API*.md`）
-
-- Antigravity 及所有 API-key 上游的使用计数不再在请求热路径上同步写盘：`ApiKeyPool.markUsed()` / `recordUsage()` 与五小时用量窗口滚动改为内存更新后按 1 秒防抖批量持久化（对齐 `AccountRegistry` 既有模式），有 usage 的请求路径从最多两次同步 `writeFileSync` 降为零次；账号配置变更（增删、状态、标签、代理绑定、导入）仍立即落盘，优雅停机时 flush 待写计数。极端情况下进程崩溃最多丢失最近 1 秒的用量统计，账号与密钥配置不受影响。（`src/auth/api-key-pool.ts`、`src/index.ts`、`tests/unit/auth/api-key-pool.test.ts`）（#871）
-
-- npm 分发渠道不再尝试发布到 npmjs 公共仓库：移除 `npm-publish.yml` 的 `publish-npm` job（该 job 此前只在配置了 `NPM_TOKEN` 时才真正发布），发布只保留 GitHub Packages（使用内置 `GITHUB_TOKEN`）。同时修正安装文档：中英文 README 不再直接给出 `npm install -g @icebear0828/codex-proxy`，改为说明 npmjs 未发布、推荐免认证的 Release 离线包 `codex-proxy-npm.zip`，并补充从 GitHub Packages 安装所需的 `read:packages` token 配置示例。（`.github/workflows/npm-publish.yml`、`.github/workflows/bump-electron.yml`、`README.md`、`README_EN.md`、`packages/npm/README.md`）
-
-- 日志速度统计要求单次响应至少输出 100 个 token；低于该值的请求不再记录 tokensPerSecond，避免短回复因计时噪声产生失真速度并拉偏仪表盘平均值。（`src/logs/metrics.ts`）
-
-- Lite 制品失败不再阻止核心桌面版本标记为 latest；发布通知会将该情况标为可选 Lite 失败。（`.github/workflows/release.yml`）
-
-- 桌面端系统托盘图标改为单击即可打开主窗口，无需双击。（`packages/electron/electron/main.ts`）
-
-- 测试命令现按宿主系统自动选择 Windows 或 Linux suite，并保留显式平台命令；两套共用测试发现和用例，Windows CI 同时运行 root 与 web suite。（`vitest.config.ts`、`vitest.shared-config.ts`、`.github/workflows/ci-quality.yml`）
-
-- 测试命令现按宿主系统自动选择 Windows 或 Linux suite，并保留显式平台命令；两套共用测试发现和用例，Windows CI 同时运行 root 与 web suite。（`vitest.config.ts`、`vitest.shared-config.ts`、`.github/workflows/ci-quality.yml`）
-
-- 仓库不再跟踪预编译的 native addon（`native/codex-tls.*.node`）与 CI 运行日志转储（`run-logs*.txt`）。这些是构建产物而非源码：各平台流水线都会重新编译 addon，源码运行也一直要求先执行 `cd native && npm install && npm run build`（README 已有说明），继续跟踪只会让过期的二进制被反复打包进发布产物。同时补齐 `.gitignore`（`logs/`、`coverage/`、`*.tgz`、`.env.*`、系统与编辑器临时文件等），避免同类文件再次误入库。
-
-- 仓库不再跟踪预编译的 native addon（`native/codex-tls.*.node`）与 CI 运行日志转储（`run-logs*.txt`）。这些是构建产物而非源码：各平台流水线都会重新编译 addon，源码运行也一直要求先执行 `cd native && npm install && npm run build`（README 已有说明），继续跟踪只会让过期的二进制被反复打包进发布产物。同时补齐 `.gitignore`（`logs/`、`coverage/`、`*.tgz`、`.env.*`、系统与编辑器临时文件等），避免同类文件再次误入库。
-
-- Antigravity OAuth 账号改由首页账号区管理；API Keys 页面不再提供 Antigravity 手动录入入口，已有 Antigravity 条目也不再显示在该列表中。（`src/routes/api-keys.ts`、`web/src/components/ApiKeyManager.tsx`）
-
-- Antigravity OAuth 使用内置 client secret，常规使用无需设置 `ANTIGRAVITY_OAUTH_CLIENT_SECRET`；该变量仍可用于覆盖默认凭据。（`src/proxy/antigravity-upstream.ts`、`.env.example`、`README.md`）
-
-- API Keys 第三方供应商模型列表缓存 TTL 从 7 天缩短至 1 小时；`POST /auth/api-keys/models` 新增 `force` 参数强制绕过缓存，响应新增 `fetchedAt` / `fromCache` / `stale` 字段；非强制刷新遇上游故障时降级返回过期缓存（`stale` 标记）而不是直接退回手动输入。（`src/auth/api-key-model-cache.ts`、`src/routes/api-keys.ts`）
-
-- API Keys 添加面板模型清单新增手动「刷新」按钮与模型筛选框，显示模型数量与更新时间；刷新失败时保留当前列表。（`web/src/components/ApiKeyManager.tsx`、`shared/hooks/use-api-keys.ts`）
-
-- API Keys 添加表单「供应商」标签更名为「供应商类型」；添加接口跳过已存在的（模型, key）组合并返回 `duplicates` 计数，同模型不同 key 仍允许添加以支持轮询。（`src/routes/api-keys.ts`、`shared/i18n/translations.ts`）
-
-- No-Node Lite 制品格式从 tar.xz 改为 zip：Python zipfile deflate -9 极限压缩、条目确定性排序，`codex-proxy.sh` 以 0755 权限位写入；产物更名为 `codex-proxy-<版本>-no-node-lite-all-platforms.zip`，打包现依赖 Python 3。（`scripts/portable/build-portable.mjs`、`scripts/portable/test-portable.mjs`、`.github/workflows/lite-ci.yml`、`.github/workflows/release.yml`、`README.md` 及各语言版本）
-
-- 统一各页面工具栏按钮风格：管理账号（`AccountBulkActions`）、API Keys（`ApiKeyManager`）、代理池（`ProxyPool`）、错误页面（`ErrorsPage`）的顶部与行内按钮全部改用 `accountToolbarControlClass` / `accountToolbarIconClass`，与首页账号列表工具栏保持一致；代理池及错误页面的文字操作按钮改为纯图标按钮（tooltip 保留文字），批量操作栏按钮样式一致化。（`web/src/components/AccountBulkActions.tsx`、`web/src/components/ApiKeyManager.tsx`、`web/src/components/ProxyPool.tsx`、`web/src/pages/AccountManagement.tsx`、`web/src/pages/ErrorsPage.tsx`）
-
-- 官方模型识别改为按名称形态前缀放行（`gpt*` / `codex*` / `oN*`），不再要求模型已收录于本地 catalog：当后端/账号尚未下发的新官方模型（如 `gpt-6-astra`）被客户端请求时，不再返回 `404 model_not_found` 或静默回退默认模型，而是按原名透传交由上游裁决；`resolveModelId` 对官方形态模型原样解析、不回退默认。边界保持不变：非官方形态的未知模型仍 `404`，裸 `codex` 哨兵仍解析为默认模型（`src/models/model-store.ts`）。
-
-- 点击「添加账户」不再立即弹出授权网页，改为弹出对话框展示授权 URL，提供「复制」与「打开链接」按钮，由用户自行选择打开时机；下方保留 RT（Refresh Token）输入与导入入口。（`web/src/components/AddAccount.tsx`、`shared/hooks/use-accounts.ts`）
-
 ### Added
+
+- 自定义 `codex-responses` 上游可通过 `ws_pool.codex_responses` 选择 WebSocket 增量续接（默认关闭）。同一连接复用 API 密钥并支持工具调用；上游断线或响应 ID 失效时，在历史完整的情况下自动全量恢复。
 
 - 完整支持 GPT-6.3（`gpt-6.3-astra`）与 GPT-6.2（`gpt-6.2-sol`、`gpt-6.2-astra`）模型系列：新增静态官方目录条目与内置短别名（`gpt-6.3 → gpt-6.3-astra`、`gpt-6.2 → gpt-6.2-sol`），Codex 富目录端点透传 6.3 新增能力字段（`minimal_client_version`、`supports_image_detail_original`、`use_responses_lite`、`supports_reasoning_effort_updates`、`node_repl_auto_review_required`）。（`src/models/model-store.ts`、`src/models/official-model-catalog.ts`、`src/models/codex-catalog.ts`）
 - 全链路补齐 `persistent`（以及 `max`、`ultra`）推理等级支持：覆盖模型后缀解析、effort 排序与 clamping、定价后缀剥离、`/v1/chat/completions` 请求 schema、`POST /admin/general-settings` 校验、Ollama `think` 映射与 Dashboard UI；转发至 Anthropic / Gemini 上游时向上钳制为 `xhigh` / `32000` 而不再降级。（`src/models/model-store.ts`、`src/translation/shared-utils.ts`、`src/translation/codex-request-to-anthropic.ts`、`src/types/openai.ts`、`src/routes/admin/settings.ts`、`src/ollama/bridge.ts`、`src/auth/usage-pricing.ts`、`web/src/components/ApiConfig.tsx`、`web/src/components/GeneralSettings.tsx`）
@@ -136,6 +96,10 @@
 - 新增「后备上游 (API Key)」账户类型：配置一个 baseUrl + apiKey，固定走 Responses 接口，仅在所有账号均不可用时作为最后兜底启用；添加账户弹窗可添加，账户列表末尾独占一行展示，支持卡片上编辑/删除，仅允许配置一个。（`src/auth/fallback-upstream.ts`、`src/routes/accounts.ts`、`src/routes/shared/proxy-handler.ts`、`web/src/components/FallbackUpstreamCard.tsx`、`web/src/components/AddAccount.tsx`）
 
 ### Fixed
+
+- 上游以 `response.incomplete`（如达到 `max_output_tokens`）结束时，WebSocket 上游连接不再一直占用，`/v1/responses` 流式客户端也不会再额外收到伪造的 `response.failed`。（`src/proxy/ws-pool.ts`、`src/proxy/ws-transport.ts`、`src/routes/responses-passthrough.ts`）
+
+- Docker 升级镜像后成本估算不再停留在旧单价（#907）：定价表改为直接读取镜像内的 `/defaults/model-pricing.yaml`，不再补种进配置卷；旧镜像补种且未改动的副本会被识别并忽略，用户改过的文件仍然生效。新增 `config/model-pricing.override.yaml` 用于按模型覆盖价格。（`src/auth/usage-pricing.ts`、`docker-entrypoint.sh`、`scripts/docker/lite-entrypoint.sh`）
 
 - 修复 VS Code Copilot 等 Responses API 客户端在老 session 续聊时因失效 `previous_response_id` 持续报错的问题（#903）：当 `store: false` 物理 WebSocket owner 丢失/过期/跨账号不匹配或上游返回 `previous_response_not_found` 时，即使 `stream: true` 也返回标准 HTTP 400 JSON（`error.code: "previous_response_not_found"`）以便客户端自动清除旧标记并重发完整历史；同时在透传 `event: error` 与客户端 WebSocket 错误帧中补齐顶层 `code`/`message` 字段。（`src/routes/shared/proxy-retry-classifier.ts`、`src/routes/shared/proxy-error-response.ts`、`src/routes/shared/proxy-handler.ts`、`src/routes/shared/direct-request-handler.ts`、`src/routes/responses-passthrough.ts`、`src/routes/responses-websocket.ts`、`src/proxy/ws-transport.ts`、`src/proxy/ws-pool.ts`）
 
@@ -226,6 +190,48 @@
 - 修复并统一桌面端与 Web 端应用图标与 Logo：生成包含 Windows 完整多分辨率的 `icon.ico`、Web `favicon.ico` / `icon.png`，Electron 主进程窗口配置中注入应用图标并移除 `electron-builder` 的 `signAndEditExecutable: false` 以确保可执行文件与任务栏/桌面快捷方式正确嵌入图标；统一 Dashboard 顶部导航栏 Logo 为品牌立方体图标。（`packages/electron/`、`web/`、`scripts/build/generate-ico.ps1`）
 
 - 移除 Dashboard 顶部导航栏与侧栏重复展示的「服务运行中」状态徽标（`web/src/components/Header.tsx`）。
+
+### Changed
+
+- 默认兜底模型 `model.default` 升级为 `gpt-6.3-astra`，默认图像宿主模型 `model.image_host_model` 升级为 `gpt-6.2-sol`，默认客户端版本同步至 `26.1209.21633`（build `38623`）。（`config/default.yaml`、`src/config-schema.ts`、`src/routes/images.ts`）
+- 更新本地定价表 `config/model-pricing.yaml`：新增 `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.2-astra`（含短别名）定价，并同步 `gpt-6.1-sol` / `gpt-6.1-terra` / `gpt-6-sol` / `gpt-6-luna` 最新官方降价。（`config/model-pricing.yaml`）
+- Dashboard Anthropic Setup 预设与 API Key 兜底目录同步至 `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6-luna`，五语 README 与 API 文档对齐官方最新目录。（`web/src/components/AnthropicSetup.tsx`、`web/src/components/GeneralSettings.tsx`、`src/auth/api-key-catalog.ts`、`README*.md`、`API*.md`）
+
+- Antigravity 及所有 API-key 上游的使用计数不再在请求热路径上同步写盘：`ApiKeyPool.markUsed()` / `recordUsage()` 与五小时用量窗口滚动改为内存更新后按 1 秒防抖批量持久化（对齐 `AccountRegistry` 既有模式），有 usage 的请求路径从最多两次同步 `writeFileSync` 降为零次；账号配置变更（增删、状态、标签、代理绑定、导入）仍立即落盘，优雅停机时 flush 待写计数。极端情况下进程崩溃最多丢失最近 1 秒的用量统计，账号与密钥配置不受影响。（`src/auth/api-key-pool.ts`、`src/index.ts`、`tests/unit/auth/api-key-pool.test.ts`）（#871）
+
+- npm 分发渠道不再尝试发布到 npmjs 公共仓库：移除 `npm-publish.yml` 的 `publish-npm` job（该 job 此前只在配置了 `NPM_TOKEN` 时才真正发布），发布只保留 GitHub Packages（使用内置 `GITHUB_TOKEN`）。同时修正安装文档：中英文 README 不再直接给出 `npm install -g @icebear0828/codex-proxy`，改为说明 npmjs 未发布、推荐免认证的 Release 离线包 `codex-proxy-npm.zip`，并补充从 GitHub Packages 安装所需的 `read:packages` token 配置示例。（`.github/workflows/npm-publish.yml`、`.github/workflows/bump-electron.yml`、`README.md`、`README_EN.md`、`packages/npm/README.md`）
+
+- 日志速度统计要求单次响应至少输出 100 个 token；低于该值的请求不再记录 tokensPerSecond，避免短回复因计时噪声产生失真速度并拉偏仪表盘平均值。（`src/logs/metrics.ts`）
+
+- Lite 制品失败不再阻止核心桌面版本标记为 latest；发布通知会将该情况标为可选 Lite 失败。（`.github/workflows/release.yml`）
+
+- 桌面端系统托盘图标改为单击即可打开主窗口，无需双击。（`packages/electron/electron/main.ts`）
+
+- 测试命令现按宿主系统自动选择 Windows 或 Linux suite，并保留显式平台命令；两套共用测试发现和用例，Windows CI 同时运行 root 与 web suite。（`vitest.config.ts`、`vitest.shared-config.ts`、`.github/workflows/ci-quality.yml`）
+
+- 测试命令现按宿主系统自动选择 Windows 或 Linux suite，并保留显式平台命令；两套共用测试发现和用例，Windows CI 同时运行 root 与 web suite。（`vitest.config.ts`、`vitest.shared-config.ts`、`.github/workflows/ci-quality.yml`）
+
+- 仓库不再跟踪预编译的 native addon（`native/codex-tls.*.node`）与 CI 运行日志转储（`run-logs*.txt`）。这些是构建产物而非源码：各平台流水线都会重新编译 addon，源码运行也一直要求先执行 `cd native && npm install && npm run build`（README 已有说明），继续跟踪只会让过期的二进制被反复打包进发布产物。同时补齐 `.gitignore`（`logs/`、`coverage/`、`*.tgz`、`.env.*`、系统与编辑器临时文件等），避免同类文件再次误入库。
+
+- 仓库不再跟踪预编译的 native addon（`native/codex-tls.*.node`）与 CI 运行日志转储（`run-logs*.txt`）。这些是构建产物而非源码：各平台流水线都会重新编译 addon，源码运行也一直要求先执行 `cd native && npm install && npm run build`（README 已有说明），继续跟踪只会让过期的二进制被反复打包进发布产物。同时补齐 `.gitignore`（`logs/`、`coverage/`、`*.tgz`、`.env.*`、系统与编辑器临时文件等），避免同类文件再次误入库。
+
+- Antigravity OAuth 账号改由首页账号区管理；API Keys 页面不再提供 Antigravity 手动录入入口，已有 Antigravity 条目也不再显示在该列表中。（`src/routes/api-keys.ts`、`web/src/components/ApiKeyManager.tsx`）
+
+- Antigravity OAuth 使用内置 client secret，常规使用无需设置 `ANTIGRAVITY_OAUTH_CLIENT_SECRET`；该变量仍可用于覆盖默认凭据。（`src/proxy/antigravity-upstream.ts`、`.env.example`、`README.md`）
+
+- API Keys 第三方供应商模型列表缓存 TTL 从 7 天缩短至 1 小时；`POST /auth/api-keys/models` 新增 `force` 参数强制绕过缓存，响应新增 `fetchedAt` / `fromCache` / `stale` 字段；非强制刷新遇上游故障时降级返回过期缓存（`stale` 标记）而不是直接退回手动输入。（`src/auth/api-key-model-cache.ts`、`src/routes/api-keys.ts`）
+
+- API Keys 添加面板模型清单新增手动「刷新」按钮与模型筛选框，显示模型数量与更新时间；刷新失败时保留当前列表。（`web/src/components/ApiKeyManager.tsx`、`shared/hooks/use-api-keys.ts`）
+
+- API Keys 添加表单「供应商」标签更名为「供应商类型」；添加接口跳过已存在的（模型, key）组合并返回 `duplicates` 计数，同模型不同 key 仍允许添加以支持轮询。（`src/routes/api-keys.ts`、`shared/i18n/translations.ts`）
+
+- No-Node Lite 制品格式从 tar.xz 改为 zip：Python zipfile deflate -9 极限压缩、条目确定性排序，`codex-proxy.sh` 以 0755 权限位写入；产物更名为 `codex-proxy-<版本>-no-node-lite-all-platforms.zip`，打包现依赖 Python 3。（`scripts/portable/build-portable.mjs`、`scripts/portable/test-portable.mjs`、`.github/workflows/lite-ci.yml`、`.github/workflows/release.yml`、`README.md` 及各语言版本）
+
+- 统一各页面工具栏按钮风格：管理账号（`AccountBulkActions`）、API Keys（`ApiKeyManager`）、代理池（`ProxyPool`）、错误页面（`ErrorsPage`）的顶部与行内按钮全部改用 `accountToolbarControlClass` / `accountToolbarIconClass`，与首页账号列表工具栏保持一致；代理池及错误页面的文字操作按钮改为纯图标按钮（tooltip 保留文字），批量操作栏按钮样式一致化。（`web/src/components/AccountBulkActions.tsx`、`web/src/components/ApiKeyManager.tsx`、`web/src/components/ProxyPool.tsx`、`web/src/pages/AccountManagement.tsx`、`web/src/pages/ErrorsPage.tsx`）
+
+- 官方模型识别改为按名称形态前缀放行（`gpt*` / `codex*` / `oN*`），不再要求模型已收录于本地 catalog：当后端/账号尚未下发的新官方模型（如 `gpt-6-astra`）被客户端请求时，不再返回 `404 model_not_found` 或静默回退默认模型，而是按原名透传交由上游裁决；`resolveModelId` 对官方形态模型原样解析、不回退默认。边界保持不变：非官方形态的未知模型仍 `404`，裸 `codex` 哨兵仍解析为默认模型（`src/models/model-store.ts`）。
+
+- 点击「添加账户」不再立即弹出授权网页，改为弹出对话框展示授权 URL，提供「复制」与「打开链接」按钮，由用户自行选择打开时机；下方保留 RT（Refresh Token）输入与导入入口。（`web/src/components/AddAccount.tsx`、`shared/hooks/use-accounts.ts`）
 
 ### Removed
 
